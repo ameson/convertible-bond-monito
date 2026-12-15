@@ -84,7 +84,7 @@ class BondStockMonitor:
             self.log(f"成功加载 {len(data)} 个可转债-正股对")
             return data
         except FileNotFoundError:
-            self.log(f"文件 {filename} 不存在，请先运行 get.py 生成数据")
+            self.log(f"文件 {filename} 不存在，请先运行 python add.py 生成数据")
             return []
         except Exception as e:
             self.log(f"加载文件失败: {e}")
@@ -258,6 +258,65 @@ class BondStockMonitor:
         
         self.log(f"  正股 {symbol}: 重试{CONFIG['retry_times']}次后仍失败")
         return None
+
+    def get_bond_min_data(self, bond_code):
+        """
+        获取单只转债的当前价格（供持仓止盈止损使用）
+
+        参数：
+            bond_code: 转债代码（6位数字，如"123241"）
+
+        返回：
+            df: 只含一行、且包含"收盘"列的DataFrame，失败返回None
+
+        功能：
+            1. 优先用 ak.bond_zh_hs_cov_spot 全市场快照中筛出该转债的最新价
+            2. 快照失败时退回 ak.bond_zh_hs_cov_min 取1分钟K线
+            3. 两条路都失败返回 None，由 check_holdings 跳过该标的
+        """
+        for attempt in range(CONFIG["retry_times"]):
+            try:
+                df_spot = ak.bond_zh_hs_cov_spot()
+                if df_spot is not None and len(df_spot) > 0 and 'code' in df_spot.columns:
+                    row = df_spot[df_spot['code'].astype(str) == str(bond_code)]
+                    if not row.empty:
+                        price = pd.to_numeric(row.iloc[0]['trade'], errors='coerce')
+                        if pd.notna(price):
+                            return pd.DataFrame({'收盘': [float(price)]})
+            except Exception as e:
+                self.log(f"  获取转债 {bond_code} 快照失败: {e}")
+
+            try:
+                df_min = ak.bond_zh_hs_cov_min(symbol=bond_code, period='1', adjust="")
+                if df_min is not None and len(df_min) >= 1 and '收盘' in df_min.columns:
+                    return df_min.tail(1)
+            except Exception as e:
+                self.log(f"  获取转债 {bond_code} 分钟数据失败: {e}")
+
+            if attempt < CONFIG["retry_times"] - 1:
+                time.sleep(CONFIG["retry_delay"])
+
+        self.log(f"  转债 {bond_code}: 重试{CONFIG['retry_times']}次后仍失败")
+        return None
+
+    def is_trading_time(self, now=None):
+        """
+        判断当前是否处于A股交易时段
+
+        参数：
+            now: 待判断的时间，默认取当前时间
+
+        返回：
+            bool: 周一至周五 9:30-11:30 或 13:00-15:00 返回 True
+
+        注意：
+            未处理法定节假日，节假日请自行停止程序
+        """
+        now = now or datetime.now()
+        if now.weekday() >= 5:
+            return False
+        hm = now.hour * 60 + now.minute
+        return (570 <= hm <= 690) or (780 <= hm <= 900)
 
     def check_single_pair(self, bond_code, bond_info):
         """
@@ -498,8 +557,8 @@ class BondStockMonitor:
         self.bond_stock_map = self.build_mapping()
         
         if not self.bond_stock_map:
-            self.log("无法加载转债数据，请先运行 get.py 生成数据文件")
-            print("无法加载转债数据，请先运行 get.py 生成数据文件")
+            self.log("无法加载转债数据，请先运行 python add.py 生成数据文件")
+            print("无法加载转债数据，请先运行 python add.py 生成数据文件")
             return
         
         self.log(f"\n开始监控，按 Ctrl+C 停止程序")
@@ -513,8 +572,7 @@ class BondStockMonitor:
                 # 判断是否为交易时间
                 # 上午：9:30-11:30
                 # 下午：13:00-15:00
-                is_trading_time = (now.hour == 9 and now.minute >= 30) or (now.hour == 10) or \
-                                  (now.hour == 11 and now.minute <= 30) or (now.hour >= 13 and now.hour < 20)
+                is_trading_time = self.is_trading_time(now)
                 
                 if is_trading_time:
                     # 交易时间内：检查持仓 + 扫描市场
